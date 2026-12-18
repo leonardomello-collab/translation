@@ -2,4 +2,4 @@
 verify_jwt = false
 
 [functions.traduzir-documento]
-verify_jwt = false
+verify_jwt = true

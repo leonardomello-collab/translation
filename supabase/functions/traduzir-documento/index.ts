@@ -1,4 +1,4 @@
-// redeploy 2026-12-18
+// redeploy 2026-12-18 verify_jwt=true
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
 import { unzipSync, zipSync } from "npm:fflate@0.8.2";
