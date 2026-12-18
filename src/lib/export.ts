@@ -113,7 +113,7 @@ function escapeText(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-// Devolve o corpo como lista de blocos. O corpo vem da Tess como texto com
+// Devolve o corpo como lista de blocos. O corpo vem do modelo como texto com
 // uma linha por parágrafo, podendo trazer formatação inline (negrito, itálico,
 // link) reaplicada na extração; se já vier em blocos HTML, mantém os blocos.
 // Em qualquer caminho o conteúdo passa pelo sanitizador: só a formatação da

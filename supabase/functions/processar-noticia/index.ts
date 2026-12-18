@@ -1,7 +1,8 @@
-// processar-noticia — traducao automatica de noticias via Tess
+// processar-noticia — traducao automatica de noticias via API do Claude
 // redeploy 2026-11-06c
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
+import Anthropic from "npm:@anthropic-ai/sdk@1.22.0";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -10,20 +11,17 @@ const corsHeaders = {
     "Content-Type, Authorization, X-Client-Info, Apikey",
 };
 
-const TESS_API_KEY = Deno.env.get("TESS_API_KEY") ?? "";
-const TESS_BASE_URL = Deno.env.get("TESS_BASE_URL") ?? "https://api.tess.im";
-const TESS_WORKSPACE_ID = Deno.env.get("TESS_WORKSPACE_ID") ?? "";
-const TESS_AGENT_EXTRACAO = Deno.env.get("TESS_AGENT_EXTRACAO") ?? "";
-const TESS_AGENT_TRADUCAO = Deno.env.get("TESS_AGENT_TRADUCAO") ?? "";
-const TESS_MODEL = Deno.env.get("TESS_MODEL") ?? "claude-4.5-haiku";
+const ANTHROPIC_API_KEY = Deno.env.get("ANTHROPIC_API_KEY") ?? "";
+// Opcional: troca o modelo sem mexer no codigo.
+const CLAUDE_MODEL = Deno.env.get("CLAUDE_MODEL") || "claude-opus-5-5";
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") ?? "";
 const SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
 
 // Limite por chamada externa. Sem ele, uma chamada que nunca responde pode
 // deixar o job "processando" sem erro e sem fim. A folga e grande de proposito:
-// materia longa ja levou 189s somando as duas chamadas a Tess, e cortar uma
+// materia longa ja levou 189s somando as duas chamadas ao modelo, e cortar uma
 // traducao valida e pior do que esperar um pouco mais pelo erro.
-const TIMEOUT_TESS_MS = 240_000;
+const TIMEOUT_CLAUDE_MS = 240_000;
 const TIMEOUT_PAGINA_MS = 30_000;
 
 // AbortSignal.timeout nem sempre existe no runtime; o controller manual vale
@@ -35,17 +33,18 @@ function limiteDeTempo(ms: number) {
 }
 
 function ehAborto(e: any): boolean {
-  return e?.name === "AbortError" || e?.name === "TimeoutError";
+  return (
+    e instanceof Anthropic.APIUserAbortError ||
+    e?.name === "AbortError" ||
+    e?.name === "TimeoutError"
+  );
 }
 
 function assertSecrets() {
-  const missing: string[] = [];
-  if (!TESS_API_KEY) missing.push("TESS_API_KEY");
-  if (!TESS_AGENT_EXTRACAO) missing.push("TESS_AGENT_EXTRACAO");
-  if (!TESS_AGENT_TRADUCAO) missing.push("TESS_AGENT_TRADUCAO");
-  if (missing.length) {
+  if (!ANTHROPIC_API_KEY) {
     throw new Error(
-      `Secrets obrigatorios ausentes: ${missing.join(", ")}. Configure via Supabase Dashboard > Edge Functions > Secrets.`
+      "Secret obrigatorio ausente: ANTHROPIC_API_KEY. Crie a chave em " +
+        "platform.claude.com e cadastre nos secrets das edge functions."
     );
   }
 }
@@ -102,37 +101,156 @@ function slugify(str: string): string {
     .join("-");
 }
 
-async function callTessAgent(
-  agentId: string,
-  userPrompt: string
-): Promise<string> {
-  const url = `${TESS_BASE_URL}/agents/${agentId}/execute`;
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${TESS_API_KEY}`,
-    "Content-Type": "application/json",
-  };
-  if (TESS_WORKSPACE_ID) headers["x-workspace-id"] = TESS_WORKSPACE_ID;
+// --- Claude -------------------------------------------------------------
+// O formato da resposta e garantido pela API (output_config.format), entao nao
+// ha mais JSON solto para garimpar no meio do texto.
+const texto = { type: "string" };
+const textoOuNulo = { anyOf: [{ type: "string" }, { type: "null" }] };
+const listaDeTexto = { type: "array", items: texto };
 
-  const limite = limiteDeTempo(TIMEOUT_TESS_MS);
-  let res: Response;
+function objeto(propriedades: Record<string, unknown>) {
+  return {
+    type: "object",
+    properties: propriedades,
+    required: Object.keys(propriedades),
+    additionalProperties: false,
+  };
+}
+
+const ESQUEMA_VERSAO = objeto({
+  titulo: texto,
+  subtitulo: textoOuNulo,
+  corpo: texto,
+  descricao: texto,
+  palavras_chave: listaDeTexto,
+  url_personalizada: texto,
+  categoria: texto,
+  titulo_destaque: texto,
+});
+
+const ESQUEMA_EXTRACAO = objeto({
+  publicado_em: textoOuNulo,
+  imagens: {
+    type: "array",
+    items: objeto({
+      url: texto,
+      caption: textoOuNulo,
+      role: { type: "string", enum: ["cover", "inline"] },
+    }),
+  },
+  versao: ESQUEMA_VERSAO,
+  notas_extracao: textoOuNulo,
+});
+
+const ESQUEMA_TRADUCAO = objeto({
+  versoes: objeto({ en: ESQUEMA_VERSAO, es: ESQUEMA_VERSAO }),
+  legendas: objeto({ en: listaDeTexto, es: listaDeTexto }),
+  notas_extracao: textoOuNulo,
+});
+
+// Estas instrucoes ficavam no cadastro dos agentes, na Tess, fora do
+// repositorio. Vieram do documento "Prompt — Extração + Tradução Adaptativa de
+// Notícias Flamengo", sem o que as regras do pedido ja contrariam: a busca das
+// URLs de referencia, o titulo em espanhol com "angulo epico" e o exemplo de
+// palavra-chave "rojinegro".
+const SISTEMA_EXTRACAO = `Você é um analista de conteúdo jornalístico especializado em mídia esportiva brasileira. Sua tarefa é extrair, com precisão, os elementos editoriais de uma notícia publicada no portal oficial do Clube de Regatas do Flamengo, a partir do HTML da página que vem no pedido.
+
+Em "versao", sempre em português:
+- titulo: a manchete principal da matéria (o <h1>), não uma chamada de capa.
+- subtitulo: a linha de apoio logo abaixo do título. Se não existir um subtítulo explícito, devolva null. Não invente nem use o primeiro parágrafo do corpo no lugar.
+- corpo: todo o texto da matéria, com os parágrafos separados por uma linha em branco. Deixe fora legendas de fotos, recomendações de "leia também", elementos de interface e banners. Copie o texto como foi publicado, inclusive as declarações: não resuma, não parafraseie e não corrija, nem quando houver uma inconsistência.
+- descricao: meta description para SEO, uma frase de 140 a 160 caracteres com o ângulo principal, em tom neutro. Se a página tiver uma description ou og:description confiável, prefira essa, ajustando o tamanho.
+- palavras_chave: de 6 a 10 termos de SEO em minúsculas, sem hashtags, sem aspas e sem repetição, incluindo o nome do protagonista, "flamengo", a categoria e os conceitos centrais da notícia.
+- url_personalizada: no formato /noticias/<categoria>/<slug-do-titulo>, com o slug em kebab-case, sem acentos, sem excesso de palavras de ligação e com até 80 caracteres.
+- categoria: a que aparece na URL da matéria (/noticias/<categoria>/<slug>), em minúsculas e sem acentos. Se a URL não tiver categoria, use "institucional".
+
+No nível raiz:
+- publicado_em: data e hora de publicação em ISO 8601 com o fuso de Brasília (YYYY-MM-DDTHH:MM:SS-03:00). Se a página mostrar só a data, use YYYY-MM-DD. Se não mostrar nenhuma, devolva null.
+- imagens: as imagens editoriais da matéria, com a URL absoluta do arquivo, a legenda visível (ou null) e o papel: "cover" para a capa, no máximo uma, e "inline" para as do corpo. Ignore ícones, logos, avatares e banners de patrocinador.
+- notas_extracao: explique em uma frase se algum campo não pôde ser extraído com confiança. Caso contrário, null.`;
+
+const SISTEMA_TRADUCAO = `Você é um editor jornalístico bilíngue (inglês e espanhol) especializado em cobertura de futebol sul-americano para audiências internacionais. Você recebe uma notícia do portal oficial do Flamengo em português e a reescreve em inglês e em espanhol. Não traduza palavra por palavra: escreva como os veículos de referência escreveriam a mesma notícia, com o vocabulário esportivo e as convenções deles. Adaptar o tom não é reescrever a história: o leitor estrangeiro recebe a mesma notícia, com os mesmos fatos.
+
+As regras que vêm no pedido (apelidos, nomes de clubes, fidelidade do título, formatação, legendas e guia de tom) valem acima destas quando houver conflito.
+
+Fatos:
+- Preserve todos os nomes, datas, valores, números, cargos, estatísticas e declarações. Não omita nem acrescente informação.
+- Nas citações, mantenha o sentido e o registro de quem falou. Não crie falas.
+- Se o texto em português tiver uma inconsistência interna (o mesmo evento em dois dias diferentes, números que não batem), não repita o erro na tradução: deixe a referência neutra e registre em notas_extracao o trecho original e o que você fez. Sem inconsistência, notas_extracao é null.
+
+Em "versoes", para "en" e "es":
+- titulo: direto e natural no idioma, só com o que está no título em português.
+- subtitulo: traduza o original. Se o original não tiver subtítulo, devolva null.
+- corpo: a matéria completa, com a mesma divisão em parágrafos do original, separados por uma linha em branco.
+- descricao: meta description escrita no idioma, de 140 a 160 caracteres, e não uma tradução literal da portuguesa.
+- palavras_chave: de 6 a 10 termos, pensando em como o torcedor daquele mercado pesquisaria a notícia. Não traduza nomes próprios consagrados (Flamengo, Libertadores).
+- categoria: a equivalente no idioma, sempre com estes nomes (português: inglês / espanhol):
+  futebol: football / futbol
+  futebol-feminino: womens-football / futbol-femenino
+  futebol-de-base: youth-football / futbol-base
+  basquete: basketball / basquetbol
+  volei: volleyball / voleibol
+  ginastica-artistica: artistic-gymnastics / gimnasia-artistica
+  esportes-aquaticos: aquatic-sports / deportes-acuaticos
+  remo: rowing / remo
+  judo: judo / judo
+  ingressos: tickets / entradas
+  institucional: institutional / institucional
+  notas-oficiais: official-statements / comunicados-oficiales
+  Se a categoria não estiver na lista, traduza em minúsculas, sem acentos e com hífen.
+- url_personalizada: /news/<categoria>/<slug> em inglês e /noticias/<categoria>/<slug> em espanhol, com a categoria já no idioma e o slug em kebab-case, sem acentos, feito a partir do título traduzido.
+
+Em "legendas", devolva as legendas das imagens na ordem pedida. Se o pedido não trouxer legendas, devolva listas vazias.`;
+
+const claude = new Anthropic({ apiKey: ANTHROPIC_API_KEY || "ausente" });
+
+async function chamarClaude(
+  sistema: string,
+  pedido: string,
+  esquema: Record<string, unknown>,
+  esforco: "low" | "medium"
+): Promise<any> {
+  const limite = limiteDeTempo(TIMEOUT_CLAUDE_MS);
+  let resposta: Anthropic.Beta.BetaMessage;
   try {
-    res = await fetch(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        temperature: "0.25",
-        model: TESS_MODEL,
-        tools: "no-tools",
-        waitExecution: true,
-        messages: [{ role: "user", content: userPrompt }],
-      }),
-      signal: limite.signal,
-    });
+    // "fallbacks" repete o pedido em outro modelo, na mesma chamada, se o
+    // filtro de seguranca recusar uma materia por engano.
+    resposta = await claude.beta.messages
+      .stream(
+        {
+          model: CLAUDE_MODEL,
+          max_tokens: 64000,
+          betas: ["server-side-fallback-2026-07-01"],
+          fallbacks: "default",
+          system: sistema,
+          output_config: {
+            effort: esforco,
+            format: { type: "json_schema", schema: esquema },
+          },
+          messages: [{ role: "user", content: pedido }],
+        },
+        { signal: limite.signal }
+      )
+      .finalMessage();
   } catch (e: any) {
     if (ehAborto(e)) {
       throw new Error(
-        `Tess nao respondeu em ${Math.round(TIMEOUT_TESS_MS / 1000)}s. ` +
+        `Claude nao respondeu em ${Math.round(TIMEOUT_CLAUDE_MS / 1000)}s. ` +
           "Use o botao de reprocessar na fila."
+      );
+    }
+    if (e instanceof Anthropic.AuthenticationError) {
+      throw new Error(
+        "Claude 401: a chave ANTHROPIC_API_KEY foi recusada. Confira se ela " +
+          "ainda esta ativa em platform.claude.com."
+      );
+    }
+    if (e instanceof Anthropic.APIError) {
+      // Sem status quando a conexao cai, ou quando o erro chega no meio da
+      // resposta.
+      const detalhe = (e.error as any)?.error?.message ?? e.message;
+      throw new Error(
+        `Claude ${e.status ?? "interrompido"}: ${String(detalhe).slice(0, 300)}`
       );
     }
     throw e;
@@ -140,46 +258,25 @@ async function callTessAgent(
     limite.cancelar();
   }
 
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`Tess ${res.status}: ${body.slice(0, 300)}`);
+  if (resposta.stop_reason === "refusal") {
+    throw new Error("O Claude recusou esta materia pelo filtro de seguranca.");
   }
-
-  const data = await res.json();
-  const resp = data.responses?.[0];
-  if (!resp)
+  if (resposta.stop_reason === "max_tokens") {
+    throw new Error("A resposta do Claude foi cortada: materia longa demais.");
+  }
+  const saida = resposta.content
+    .map((b) => (b.type === "text" ? b.text : ""))
+    .join("");
+  try {
+    return JSON.parse(saida);
+  } catch {
     throw new Error(
-      `Resposta Tess vazia: ${JSON.stringify(data).slice(0, 200)}`
-    );
-  if (resp.status === "failed" || resp.status === "error") {
-    throw new Error(
-      `Tess falhou: ${resp.output?.slice(0, 200) ?? "sem detalhes"}`
+      `Resposta do Claude fora do formato. Preview: "${saida.slice(0, 200)}"`
     );
   }
-  return resp.output ?? "";
 }
 
-function extractJson(text: string): any {
-  const fences = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/g)].map(
-    (m) => m[1]
-  );
-  const candidates = [...fences, text];
-  for (const raw of candidates) {
-    const start = raw.indexOf("{");
-    const end = raw.lastIndexOf("}");
-    if (start === -1 || end === -1 || end <= start) continue;
-    try {
-      return JSON.parse(raw.slice(start, end + 1));
-    } catch {
-      /* try next */
-    }
-  }
-  throw new Error(
-    `JSON nao encontrado na resposta Tess. Preview: "${text.slice(0, 300)}"`
-  );
-}
-
-// Remove blocos que nao carregam conteudo editorial antes de enviar a Tess.
+// Remove blocos que nao carregam conteudo editorial antes de enviar ao modelo.
 // Sem isso, paginas pesadas em script estouravam o corte de 80k chars antes
 // do texto da noticia, causando "Extracao incompleta".
 function limparHtml(html: string): string {
@@ -214,7 +311,7 @@ export interface ImagemInline {
 // Extrai as imagens do corpo renderizado da materia (div __articleContent),
 // anotando para cada uma quantos blocos de texto a precedem. E isso que
 // permite reinserir a imagem no lugar certo do texto traduzido na exportacao.
-// Deterministico: nao passa pela Tess, que nao preserva a posicao.
+// Deterministico: nao passa pelo modelo, que nao preserva a posicao.
 // Recorte do HTML que corresponde ao corpo renderizado da materia.
 // O site gera a classe com um hash que ja mudou de formato: antes
 // "...-module__9x993W__articleContent" (dois underscores), em 29/10/2026 virou
@@ -337,8 +434,8 @@ export function extrairImagensInline(html: string): ImagemInline[] {
 }
 
 // --- Formatacao inline (negrito, italico, link) ----------------------------
-// A Tess devolve o corpo em texto puro: a materia perde negrito, italico e
-// links. Em vez de pedir que ela preserve as tags (que o prompt dela nao
+// O modelo devolve o corpo em texto puro: a materia perde negrito, italico e
+// links. Em vez de pedir que ela preserve as tags (que o prompt nao
 // garante), os trechos formatados sao lidos direto do HTML e reaplicados no
 // corpo por casamento EXATO de texto. Casamento por texto, nao por indice de
 // paragrafo: a contagem de paragrafos nao bate entre os idiomas.
@@ -414,7 +511,7 @@ export function extrairSpansFormatados(html: string): SpanFormatado[] {
   return out;
 }
 
-// Diferencas que aparecem entre o HTML e o texto da Tess: aspas e apostrofos
+// Diferencas que aparecem entre o HTML e o texto do modelo: aspas e apostrofos
 // tipograficos, travessao, reticencias, nbsp e espacos repetidos. Normaliza
 // essas variacoes guardando, para cada caractere normalizado, a posicao
 // correspondente no texto original.
@@ -684,9 +781,7 @@ async function processarUrl(
     existente?.group_id ?? `flanews_${today}_${tempSlug.slice(0, 40)}_${hash6}`;
 
   // PARTE 1: Extracao
-  // O formato de saida dos agentes fica na Tess, fora deste repositorio; o
-  // campo extra e pedido aqui, no texto do pedido, e tratado como opcional:
-  // se nao vier, o titulo de destaque sai vazio e o CMS usa o titulo normal.
+  // O titulo de destaque e opcional: se vier vazio, o CMS usa o titulo normal.
   const instrucaoApelidos =
     'APELIDOS DO CLUBE: sao nomes proprios e nao se traduzem. Em espanhol e ' +
     'ingles escreva sempre "Rubro-Negro" (nunca "Rojo-Negro", "rojinegro" ou ' +
@@ -719,25 +814,27 @@ async function processarUrl(
     '(crise, historico, convincente, brilhante). Reformatar o que ja existe e ' +
     'permitido: "02/11 a 08/11" -> "November 2-8". No corpo, nenhum dado novo.';
   const instrucaoDestaque =
-    'TITULO DE DESTAQUE: inclua em cada idioma, dentro de "versoes", o campo ' +
-    '"titulo_destaque": versao curta do titulo para banner, de ate 60 ' +
-    'caracteres, no idioma daquela versao, sem ponto final. Se nao der para ' +
+    'TITULO DE DESTAQUE: o campo "titulo_destaque" e uma versao curta do ' +
+    'titulo para banner, de ate 60 caracteres, no idioma daquela versao, sem ' +
+    'ponto final. Se nao der para ' +
     'encurtar sem perder o sentido, devolva string vazia.';
-  const userMsg1 = `URL: ${url_origem}\ngroup_id sugerido: ${group_id}\n\n${instrucaoDestaque}\n\nHTML:\n${cleanedHtml}`;
-  const text1 = await callTessAgent(TESS_AGENT_EXTRACAO, userMsg1);
-  const parte1 = extractJson(text1);
-  parte1.url_origem = url_origem;
-  parte1.group_id = group_id;
+  const userMsg1 = `URL: ${url_origem}\n\n${instrucaoDestaque}\n\nHTML:\n${cleanedHtml}`;
+  const parte1 = await chamarClaude(
+    SISTEMA_EXTRACAO,
+    userMsg1,
+    ESQUEMA_EXTRACAO,
+    "low"
+  );
 
-  const ptBR = parte1.versoes?.["pt-BR"];
+  const ptBR = parte1.versao;
   if (!ptBR?.titulo || !ptBR?.corpo || ptBR.corpo.length < 50) {
     throw new Error(
       `Extracao incompleta — titulo="${ptBR?.titulo ?? ""}", corpo=${ptBR?.corpo?.length ?? 0} chars. A pagina pode nao ser uma noticia valida.`
     );
   }
 
-  // Reaplica negrito/italico/links no pt-BR antes da traducao: o texto que a
-  // Tess recebe ja vai com as tags, o que da chance de EN e ES voltarem
+  // Reaplica negrito/italico/links no pt-BR antes da traducao: o texto que o
+  // modelo recebe ja vai com as tags, o que da chance de EN e ES voltarem
   // formatados tambem.
   if (ptBR?.corpo) {
     ptBR.corpo = aplicarFormatacao(ptBR.corpo, spansFormatados);
@@ -747,7 +844,7 @@ async function processarUrl(
     .from("jobs_traducao")
     .update({
       fase: "traducao",
-      group_id: parte1.group_id,
+      group_id,
       updated_at: new Date().toISOString(),
     })
     .eq("id", jobId);
@@ -767,23 +864,38 @@ async function processarUrl(
       "vazia). Credito de foto se mantem: so traduza a parte descritiva.\n" +
       legendasPt.map((l, i) => `${i}: ${l}`).join("\n")
     : "";
-  const userMsg2 = `JSON da Parte 1:\n${JSON.stringify(parte1)}\n\n${instrucaoFormatacao}\n\n${instrucaoFidelidade}\n\n${instrucaoDestaque}\n\n${instrucaoApelidos}\n\n${instrucaoClubes}\n\n${instrucaoLegendas}\n\n${GUIA_TOM_EN}\n\n${GUIA_TOM_ES}\n\nReferencias EN (se nao abrirem, vale o guia acima):\n${refsEn.join("\n") || "(nenhuma)"}\n\nReferencias ES (se nao abrirem, vale o guia acima):\n${refsEs.join("\n") || "(nenhuma)"}`;
-  const text2 = await callTessAgent(TESS_AGENT_TRADUCAO, userMsg2);
-  const parte2 = extractJson(text2);
+  // O modelo nao abre links: as URLs entram so para dizer quais sao os
+  // veiculos, e o tom vem dos guias.
+  const userMsg2 = `Noticia em portugues (JSON):\n${JSON.stringify(ptBR)}\n\n${instrucaoFormatacao}\n\n${instrucaoFidelidade}\n\n${instrucaoDestaque}\n\n${instrucaoApelidos}\n\n${instrucaoClubes}\n\n${instrucaoLegendas}\n\n${GUIA_TOM_EN}\n\n${GUIA_TOM_ES}\n\nVeiculos de referencia EN:\n${refsEn.join("\n") || "(nenhum)"}\n\nVeiculos de referencia ES:\n${refsEs.join("\n") || "(nenhum)"}`;
+  const traducao = await chamarClaude(
+    SISTEMA_TRADUCAO,
+    userMsg2,
+    ESQUEMA_TRADUCAO,
+    "medium"
+  );
 
-  parte2.url_origem = url_origem;
-  parte2.group_id = parte1.group_id;
-  if (!parte2.imagens) parte2.imagens = parte1.imagens;
-  if (avisoEstrutura) {
-    parte2.notas_extracao = [avisoEstrutura, parte2.notas_extracao ?? parte1.notas_extracao ?? ""]
-      .filter(Boolean)
-      .join("\n");
-  }
-  // Substitui as imagens inline da Tess pelas extraidas do HTML, que trazem
-  // posicao e atributos. A capa segue vindo da Tess; se ela nao marcar uma,
+  // O portugues vem direto da extracao: a traducao nao passa por cima dele.
+  const parte2: any = {
+    group_id,
+    url_origem,
+    publicado_em: parte1.publicado_em,
+    imagens: parte1.imagens,
+    legendas: traducao.legendas,
+    versoes: {
+      "pt-BR": ptBR,
+      en: traducao.versoes.en,
+      es: traducao.versoes.es,
+    },
+    notas_extracao:
+      [avisoEstrutura, parte1.notas_extracao, traducao.notas_extracao]
+        .filter(Boolean)
+        .join("\n") || null,
+  };
+  // Substitui as imagens inline do modelo pelas extraidas do HTML, que trazem
+  // posicao e atributos. A capa segue vindo do modelo; se ele nao marcar uma,
   // usa o og:image da pagina.
-  const capaTess = (parte2.imagens ?? []).find((i: any) => i.role === "cover");
-  const capa = capaTess ?? (capaOg ? { url: capaOg, caption: null, role: "cover" } : null);
+  const capaModelo = (parte2.imagens ?? []).find((i: any) => i.role === "cover");
+  const capa = capaModelo ?? (capaOg ? { url: capaOg, caption: null, role: "cover" } : null);
   // Legendas traduzidas voltam como arrays na mesma ordem das midias inline.
   const legendasTraduzidas = (idioma: string): string[] => {
     const l = parte2.legendas?.[idioma];
@@ -801,10 +913,6 @@ async function processarUrl(
     })),
   ];
   parte2.alinhamento_corpo = alinhamento;
-  if (!parte2.publicado_em) parte2.publicado_em = parte1.publicado_em;
-  if (parte2.versoes && !parte2.versoes["pt-BR"] && parte1.versoes?.["pt-BR"]) {
-    parte2.versoes["pt-BR"] = parte1.versoes["pt-BR"];
-  }
   // A instrucao de fidelidade nao segura sozinha (o espanhol voltou a por o
   // placar no titulo mesmo com a regra escrita). Entao a violacao vira aviso
   // visivel na avaliacao, em vez de passar batido para o CMS.
@@ -835,19 +943,12 @@ async function processarUrl(
     parte2.notas_extracao = [aviso, parte2.notas_extracao ?? ""].filter(Boolean).join("\n");
   }
 
-  // Se a parte 2 reescreveu o pt-BR sem as tags, reaplica: o portugues nao
-  // depende da Tess para manter a formatacao.
-  const ptFinal = parte2.versoes?.["pt-BR"];
-  if (ptFinal?.corpo && !/<(strong|em|u|a)\b/i.test(ptFinal.corpo)) {
-    ptFinal.corpo = aplicarFormatacao(ptFinal.corpo, spansFormatados);
-  }
-
   await persistir(parte2);
   return { group_id: parte2.group_id };
 }
 
 // A instrucao no prompt pede a forma certa dos apelidos; isto aqui garante.
-// So trata o que foi observado na saida da Tess em espanhol: "Rojo-Negro" e
+// So trata o que foi observado na saida em espanhol: "Rojo-Negro" e
 // "rojinegro" (traducao literal de Rubro-Negro) e "Mengao" sem o til. Como
 // toda materia e sobre o Flamengo, o apelido solto no texto e sempre dele.
 // Nao mexe em "el Rojo", que tambem e apelido do Independiente: ali a
