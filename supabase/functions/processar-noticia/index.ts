@@ -1,5 +1,5 @@
 // processar-noticia — traducao automatica de noticias via API do Claude
-// redeploy 2026-11-06c
+// redeploy 2026-12-18
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
 import Anthropic from "npm:@anthropic-ai/sdk@1.22.0";

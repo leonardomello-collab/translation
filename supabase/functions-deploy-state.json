@@ -3,11 +3,11 @@
   "functions": {
     "processar-noticia": {
       "hasChanged": false,
-      "hash": "d0eaeda8b7e4bb309cfd2cca55e53cb6ebead15f49846a308cca0d99627fca29"
+      "hash": "b660940f81eb3e943d3ba3819c72c4677be5b471dc9c2f2609ee7e1ab1670b48"
     },
     "traduzir-documento": {
       "hasChanged": false,
-      "hash": "97752ef22851bc9d4817621e318a9345773c945f739cecc4ee3e9477d0c95fcf"
+      "hash": "c3fef7cefef4ffb75936a75c3d370d31958f31bc06625e2d55986e7c1dc28769"
     }
   }
 }

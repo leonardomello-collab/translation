@@ -1,2 +1,5 @@
 [functions.processar-noticia]
 verify_jwt = false
+
+[functions.traduzir-documento]
+verify_jwt = false
