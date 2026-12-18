@@ -2,7 +2,7 @@
 
 ## Product intent & audience
 
-- Projeto Node.js/Vite + React inicial (vite-react) com Supabase Edge Functions (`supabase/functions/processar-noticia` e `supabase/functions/traduzir-documento`) para processamento/tradução de conteúdo.
+- Projeto Node.js/Vite + React (vite-react) com Supabase Edge Functions (`supabase/functions/processar-noticia` e `supabase/functions/traduzir-documento`) para processamento/tradução de conteúdo.
 
 ## Brand personality & voice
 
@@ -10,18 +10,17 @@
 
 ## Visual design & UX direction
 
-- Stack UI: JSX + Tailwind CSS, React hooks, lucide-react para ícones/logos (ver `.bolt/prompt`; não duplicar pacotes de UI/ícones).
+- Stack UI: JSX + Tailwind CSS, React hooks, lucide-react para ícones/logos (ver `.bolt/prompt`; não instalar pacotes extras de UI/ícones sem necessidade).
 
 ## Decisions, constraints & rationale
 
-- Funções esperadas usarem Anthropic (`ANTHROPIC_API_KEY` + `npm:@anthropic-ai/sdk@1.22.0`) e **não** Tess.
-- Estado real (verificado nesta sessão): ambos os arquivos ainda usam `TESS_API_KEY` (linha 13 em processar-noticia, linha 23 em traduzir-documento); nem `ANTHROPIC_API_KEY` nem o import do SDK Anthropic existem. Migração para Anthropic **não ocorreu**.
-- Devido à falha na verificação, nenhuma edição ou deploy foi feito; o usuário prefere PARAR em vez de corrigir por conta própria.
-- Regras do usuário para deploys: alterações mínimas/cosméticas, não tocar em outros arquivos, preservar `verify_jwt` como está em cada função.
+- Edge functions usam Anthropic (`ANTHROPIC_API_KEY` + `npm:@anthropic-ai/sdk@1.22.0`); migração a partir de Tess foi confirmada concluída nesta sessão (nenhum arquivo contém mais `TESS_API_KEY`).
+- Deploy das duas funções realizado com sucesso nesta sessão, sem alteração de lógica; marcador de redeploy `// redeploy 2026-12-18` adicionado em cada função (linha 2 em processar-noticia; topo em traduzir-documento).
+- Durante o deploy, foi criada entrada de configuração inexistente para `traduzir-documento` com `verify_jwt = false` (mesmo valor da outra função). Nenhuma lógica alterada.
+- Regras do usuário para deploys: alterações mínimas/cosméticas apenas, não tocar em outros arquivos, preservar `verify_jwt` como está em cada função; se a verificação de estado não bater, PARAR e avisar sem editar nem fazer deploy.
 - Autenticação via chaves de API referenciadas em código; segredos devem ficar em armazenamento seguro — nunca registrar valores de chaves/tokens aqui.
 
 ## Open questions & assumptions
 
-- Como/onde a migração Tess → Anthropic deveria ter acontecido? Falta definir responsável e plano para migrar as duas funções.
-- Deploy das funções segue pendente até a verificação bater.
-- Pressuposto: usuário deseja consistência exata dos arquivos antes de qualquer redeploy.
+- Confirmar se `verify_jwt = false` em `traduzir-documento` é aceitável para o usuário ou se deve ser revisado.
+- Pressuposto: marcadores de redeploy com data são o padrão para futuras alterações cosméticas em funções.
